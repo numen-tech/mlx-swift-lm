@@ -175,6 +175,9 @@ final class ResidualRMSNormTests: XCTestCase {
             return (stock, fused)
         }
         XCTAssertTrue(stock.isLinear)
+        // Compiled decode is for inference only (`supportsCompiledDecode`), as a loaded model is.
+        stock.train(false)
+        fused.train(false)
         fused.fusesResidualRMSNorm = true
         let prompt = (MLXRandom.normal([1, 5, 5120], key: MLXRandom.key(5)) * 4).asType(.float16)
         let step = (MLXRandom.normal([1, 1, 5120], key: MLXRandom.key(6)) * 4).asType(.float16)
@@ -186,6 +189,7 @@ final class ResidualRMSNormTests: XCTestCase {
             return [a, b]
         }
         let expected = run(stock)
+        XCTAssertTrue(stock.compiledGDNIsCompiled, "the decode step did not take the compiled trace")
         let actual = run(fused)
         XCTAssertTrue(fused.compiledGDNIsCompiled, "the decode step did not take the compiled trace")
         assertBitEqual(actual[0], expected[0], "VLM layer prefill")
