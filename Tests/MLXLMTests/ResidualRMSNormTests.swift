@@ -13,6 +13,7 @@ import MLXNN
 import XCTest
 
 @testable import MLXLLM
+@testable import MLXVLM
 
 final class ResidualRMSNormTests: XCTestCase {
 
@@ -72,6 +73,22 @@ final class ResidualRMSNormTests: XCTestCase {
         assertBitEqual(bnormed, MLXFast.rmsNorm(x + row, weight: w, eps: 1e-5), "broadcast norm")
     }
 
+    /// Rows under 8 elements and the CPU take the two ops (the kernel needs neither).
+    func testNarrowRowsAndCPUFallBack() {
+        let x = MLXRandom.normal([3, 4]).asType(.float16)
+        let w = MLXArray.ones([4]).asType(.float16)
+        let (sum, normed) = residualRMSNorm(x, x, weight: w, eps: 1e-5)
+        assertBitEqual(sum, x + x, "narrow sum")
+        assertBitEqual(normed, MLXFast.rmsNorm(x + x, weight: w, eps: 1e-5), "narrow norm")
+        Device.withDefaultDevice(.cpu) {
+            let x = MLXRandom.normal([2, 64])
+            let w = MLXArray.ones([64])
+            let (sum, normed) = residualRMSNorm(x, x, weight: w, eps: 1e-5)
+            assertBitEqual(sum, x + x, "cpu sum")
+            assertBitEqual(normed, MLXFast.rmsNorm(x + x, weight: w, eps: 1e-5), "cpu norm")
+        }
+    }
+
     // MARK: - Qwen 3.5
 
     private func configuration(hiddenSize: Int) throws -> Qwen35TextConfiguration {
@@ -128,6 +145,51 @@ final class ResidualRMSNormTests: XCTestCase {
         XCTAssertTrue(
             zip(actual, expected).allSatisfy { $0.bitPattern == $1.bitPattern },
             "hidden \(hiddenSize): fused logits differ")
+    }
+
+    /// The VLM decoder layer (the class a Ternary Bonsai 2 pack loads as): a GDN layer's eager
+    /// prefill and its compiled single-token decode, fused against stock, bit for bit.
+    func testQwen35VLMDecoderLayerFusedMatches() throws {
+        let config = try JSONDecoder().decode(
+            MLXVLM.Qwen35Configuration.TextConfiguration.self,
+            from: Data(
+                """
+                {
+                    "model_type": "qwen3_5",
+                    "hidden_size": 5120, "num_hidden_layers": 4, "intermediate_size": 64,
+                    "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 16,
+                    "linear_num_value_heads": 2, "linear_num_key_heads": 1,
+                    "linear_key_head_dim": 16, "linear_value_head_dim": 16,
+                    "linear_conv_kernel_dim": 4, "vocab_size": 32,
+                    "full_attention_interval": 2, "rms_norm_eps": 1e-6,
+                    "num_experts": 0, "num_experts_per_tok": 0,
+                    "moe_intermediate_size": 16, "shared_expert_intermediate_size": 16
+                }
+                """.utf8))
+        let (stock, fused) = withRandomState(MLXRandom.RandomState(seed: 29)) {
+            let stock = Qwen35Language.DecoderLayer(config, layerIdx: 0)
+            let fused = Qwen35Language.DecoderLayer(config, layerIdx: 0)
+            let half = stock.parameters().mapValues { $0.asType(.float16) }
+            stock.update(parameters: half)
+            fused.update(parameters: half)
+            return (stock, fused)
+        }
+        XCTAssertTrue(stock.isLinear)
+        fused.fusesResidualRMSNorm = true
+        let prompt = (MLXRandom.normal([1, 5, 5120], key: MLXRandom.key(5)) * 4).asType(.float16)
+        let step = (MLXRandom.normal([1, 1, 5120], key: MLXRandom.key(6)) * 4).asType(.float16)
+        func run(_ layer: Qwen35Language.DecoderLayer) -> [MLXArray] {
+            let cache = MambaCache()
+            let a = layer(prompt, attentionMask: nil, ssmMask: nil, cache: cache, positionIds: nil)
+            let b = layer(step, attentionMask: nil, ssmMask: nil, cache: cache, positionIds: nil)
+            eval(a, b)
+            return [a, b]
+        }
+        let expected = run(stock)
+        let actual = run(fused)
+        XCTAssertTrue(fused.compiledGDNIsCompiled, "the decode step did not take the compiled trace")
+        assertBitEqual(actual[0], expected[0], "VLM layer prefill")
+        assertBitEqual(actual[1], expected[1], "VLM layer compiled decode")
     }
 
     func testQwen35FusedSingleRowWidthMatches() throws {

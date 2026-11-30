@@ -20,15 +20,20 @@ public protocol ResidualRMSNormFusing: AnyObject {
 /// over that rounded sum, with the same reads per thread, threadgroup size and reduction order.
 ///
 /// The fused kernel takes only the case that `MLXFast.rmsNorm` runs as written: `x` and `r` of one
-/// shape, `x`, `r` and a 1-D `weight` of one floating dtype, and a last axis that matches `weight`.
-/// Anything else returns the two ops unfused.
+/// shape, `x`, `r` and a 1-D `weight` of one floating dtype, a last axis of at least 8 that matches
+/// `weight`, on the GPU. Anything else returns the two ops unfused.
 public func residualRMSNorm(
     _ x: MLXArray, _ r: MLXArray, weight: MLXArray, eps: Float
 ) -> (sum: MLXArray, normed: MLXArray) {
     let dtype = x.dtype
     guard x.shape == r.shape, x.ndim >= 1, r.dtype == dtype, weight.dtype == dtype,
         weight.ndim == 1, weight.dim(0) == x.dim(-1),
-        [.float16, .bfloat16, .float32].contains(dtype)
+        [.float16, .bfloat16, .float32].contains(dtype),
+        // A row of fewer than 8 elements: MLX hands a small `w` to the kernel in the constant
+        // address space, which the body below does not take. An empty row has nothing to fuse.
+        x.dim(-1) >= 8,
+        // A custom Metal kernel runs on the GPU only; MLXFast.rmsNorm has a CPU fallback.
+        Device.defaultDevice().deviceType == .gpu
     else {
         let h = x + r
         return (h, MLXFast.rmsNorm(h, weight: weight, eps: eps))

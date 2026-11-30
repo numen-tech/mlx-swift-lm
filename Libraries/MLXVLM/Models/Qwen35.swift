@@ -1105,9 +1105,13 @@ public enum Qwen35Language {
         }
     }
 
-    open class DecoderLayer: Module {
+    open class DecoderLayer: Module, ResidualRMSNormFusing {
         let isLinear: Bool
         let allowsCompiledDecode: Bool
+
+        /// Fold the post-mixer residual add into `postAttentionLayerNorm` (`residualRMSNorm`,
+        /// one dispatch, bit-identical). Off by default (numen-tech/gemma4-qat#2178 item 2c).
+        public var fusesResidualRMSNorm = false
 
         @ModuleInfo(key: "self_attn") var selfAttn: Attention?
         @ModuleInfo(key: "linear_attn") var linearAttn: GatedDeltaNet?
@@ -1200,9 +1204,8 @@ public enum Qwen35Language {
                     normed, mask: attentionMask, cache: cache, positionIds: positionIds)
             }
 
-            let h = x + r
+            let (h, postNormed) = residualAndPostNorm(x, r)
             opCostMark("layer.residual", h)
-            let postNormed = postAttentionLayerNorm(h)
             opCostMark("layer.post_norm", postNormed)
             let out = h + mlpForward(postNormed, allowCompiledDecode: canCompile)
             opCostMark("layer.residual", out)
@@ -1251,9 +1254,9 @@ public enum Qwen35Language {
         ) -> (output: MLXArray, convState: MLXArray, recurrentState: MLXArray) {
             let result = linearAttn!.forward(
                 inputLayerNorm(x), convState: convState, recState: recState, mask: nil)
-            let h = x + result.output
+            let (h, postNormed) = residualAndPostNorm(x, result.output)
             return (
-                h + mlpForward(postAttentionLayerNorm(h), allowCompiledDecode: false),
+                h + mlpForward(postNormed, allowCompiledDecode: false),
                 result.convState,
                 result.recurrentState
             )
@@ -1285,8 +1288,17 @@ public enum Qwen35Language {
             x: MLXArray, attention: MLXArray, gate: MLXArray
         ) -> MLXArray {
             let r = selfAttn!.mergeHeadsAndProject(attention: attention, gate: gate)
+            let (h, postNormed) = residualAndPostNorm(x, r)
+            return h + mlpForward(postNormed, allowCompiledDecode: false)
+        }
+
+        /// `h = x + r` and `postAttentionLayerNorm(h)`, fused when `fusesResidualRMSNorm` is on.
+        private func residualAndPostNorm(_ x: MLXArray, _ r: MLXArray) -> (MLXArray, MLXArray) {
+            if fusesResidualRMSNorm {
+                return residualRMSNorm(x, r, norm: postAttentionLayerNorm)
+            }
             let h = x + r
-            return h + mlpForward(postAttentionLayerNorm(h), allowCompiledDecode: false)
+            return (h, postAttentionLayerNorm(h))
         }
 
         private func mlpForward(_ x: MLXArray, allowCompiledDecode: Bool) -> MLXArray {
