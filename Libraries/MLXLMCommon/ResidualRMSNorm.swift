@@ -32,19 +32,22 @@ public protocol ResidualRMSNormFusing: AnyObject {
 public func residualRMSNorm(
     _ x: MLXArray, _ r: MLXArray, weight: MLXArray, eps: Float
 ) -> (sum: MLXArray, normed: MLXArray) {
+    func unfused() -> (sum: MLXArray, normed: MLXArray) {
+        let h = x + r
+        return (h, MLXFast.rmsNorm(h, weight: weight, eps: eps))
+    }
     let dtype = x.dtype
     guard x.shape == r.shape, x.ndim >= 1, r.dtype == dtype, weight.dtype == dtype,
         weight.ndim == 1, weight.dim(0) == x.dim(-1),
         [.float16, .bfloat16, .float32].contains(dtype),
         // A row of fewer than 8 elements: MLX hands a small `w` to the kernel in the constant
-        // address space, which the body below does not take. An empty row has nothing to fuse.
+        // address space, which the body below does not take.
         x.dim(-1) >= 8,
+        // An empty input has nothing to fuse.
+        x.size > 0,
         // A custom Metal kernel runs on the GPU only; MLXFast.rmsNorm has a CPU fallback.
         Device.defaultDevice().deviceType == .gpu
-    else {
-        let h = x + r
-        return (h, MLXFast.rmsNorm(h, weight: weight, eps: eps))
-    }
+    else { return unfused() }
     let axis = x.dim(-1)
     let rows = x.size / axis
     let looped = axis > ResidualRMSNormKernels.loopedLimit
@@ -57,11 +60,8 @@ public func residualRMSNorm(
         let needed = (axis + ResidualRMSNormKernels.nReads - 1) / ResidualRMSNormKernels.nReads
         threadgroup = 32 * ((needed + 31) / 32)
     }
-    // No rows, or a grid wider than the kernel launch takes (an Int32), keeps the two ops.
-    guard rows > 0, rows * threadgroup <= Int(Int32.max) else {
-        let h = x + r
-        return (h, MLXFast.rmsNorm(h, weight: weight, eps: eps))
-    }
+    // A grid wider than the kernel launch takes (an Int32) keeps the two ops.
+    guard rows * threadgroup <= Int(Int32.max) else { return unfused() }
     let kernel = ResidualRMSNormKernels.shared.kernel(looped: looped, eps: eps)
     let out = kernel(
         [x, r, weight],
