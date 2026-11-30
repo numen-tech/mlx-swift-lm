@@ -1278,7 +1278,12 @@ public enum Qwen35Language {
         }
 
         private let compiledLinearVerify: CompiledTrace<DecoderLayer> = CompiledTrace(
-            state: { layer in [layer] + (layer.linearAttn?.fusedProjectionTraceState ?? []) },
+            state: { layer in
+                // As the decode trace does: a later update of the fused input projection must
+                // drop this trace too, or it would replay the old fused buffers.
+                layer.linearAttn?.registerFusedProjectionTrace(layer.compiledLinearVerify)
+                return [layer] + (layer.linearAttn?.fusedProjectionTraceState ?? [])
+            },
             body: { layer, arguments in
                 let attn = layer.linearAttn!
                 let result = attn.forward(
