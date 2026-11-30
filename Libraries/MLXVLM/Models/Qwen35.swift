@@ -860,7 +860,8 @@ public enum Qwen35Language {
             convState: MLXArray,
             recurrentState: MLXArray,
             checkpoint: (conv: MLXArray, recurrent: MLXArray)?,
-            rollback: MambaCache.RollbackRebuild?
+            rollback: MambaCache.RollbackRebuild?,
+            rollbackInputs: [MLXArray]?
         ) {
             let B = x.dim(0)
             let S = x.dim(1)
@@ -904,6 +905,7 @@ public enum Qwen35Language {
             let newRecState: MLXArray
             let checkpoint: (conv: MLXArray, recurrent: MLXArray)?
             var rollback: MambaCache.RollbackRebuild?
+            var rollbackInputs: [MLXArray]?
             if recordRollback, mask == nil, S >= 2 {
                 // Rollback recording: the verify's own recurrence, from the same inputs, and a
                 // closure over those inputs (already materialized by this pass) that rebuilds the
@@ -911,7 +913,6 @@ public enum Qwen35Language {
                 let (g, beta) = gatedDeltaGates(a: a, b: b, aLog: aLog, dtBias: dtBias)
                 opCostMark("gdn.gates", g, beta)
                 let kernelOK = !training
-                let window = convKernelSize - 1
                 // Always the custom kernel, as the replay below is: a recorded pass and its
                 // rebuild must run the same recurrence even inside a `GatedDeltaFastRoute` region.
                 (out, newRecState) = GatedDeltaFastRoute.$isEnabled.withValue(false) {
@@ -920,21 +921,10 @@ public enum Qwen35Language {
                         mask: nil, useKernel: kernelOK)
                 }
                 opCostMark("gdn.recurrence", out, newRecState)
-                rollback = { base, rows in
-                    let state = gatedDeltaReplayState(
-                        k: kNormed[0..., ..<rows, 0..., 0...],
-                        v: v[0..., ..<rows, 0..., 0...],
-                        g: g[0..., ..<rows, 0...],
-                        beta: beta[0..., ..<rows, 0...],
-                        // A cold cache's base has no state: start from the pass's own initial
-                        // state (a float16 one when the layer stores float16), so the rebuilt
-                        // state keeps the storage dtype (Codex P2, #1697).
-                        state: base[1] ?? recState, useKernel: kernelOK)
-                    let conv =
-                        window > 0
-                        ? contiguous(convInput[0..., rows ..< (rows + window), 0...]) : nil
-                    return [conv, state]
-                }
+                rollbackInputs = [kNormed, v, g, beta, convInput]
+                rollback = rollbackRebuild(
+                    kNormed: kNormed, v: v, g: g, beta: beta, convInput: convInput,
+                    initialState: recState, useKernel: kernelOK)
                 checkpoint = nil
             } else if let split = checkpointAfter, split > 0, split < S {
                 let prefixMask = mask.map { $0[0..., ..<split] }
@@ -1032,8 +1022,34 @@ public enum Qwen35Language {
             let projectedOut = outProj(gated.reshaped(B, S, -1))
             opCostMark("gdn.out_proj", projectedOut)
             return (
-                projectedOut, newConvState, newRecState, checkpoint, rollback
+                projectedOut, newConvState, newRecState, checkpoint, rollback, rollbackInputs
             )
+        }
+
+        /// What rebuilds the state after any shorter prefix of a recorded verify pass, from that
+        /// pass's own materialized inputs (`[kNormed, v, g, beta, convInput]`), without another
+        /// pass through the projections. Built outside any trace: a compiled verify step returns
+        /// those inputs as outputs and builds this from them (numen-tech/gemma4-qat#2178 item 2a).
+        func rollbackRebuild(
+            kNormed: MLXArray, v: MLXArray, g: MLXArray, beta: MLXArray, convInput: MLXArray,
+            initialState recState: MLXArray?, useKernel kernelOK: Bool
+        ) -> MambaCache.RollbackRebuild {
+            let window = convKernelSize - 1
+            return { base, rows in
+                let state = gatedDeltaReplayState(
+                    k: kNormed[0..., ..<rows, 0..., 0...],
+                    v: v[0..., ..<rows, 0..., 0...],
+                    g: g[0..., ..<rows, 0...],
+                    beta: beta[0..., ..<rows, 0...],
+                    // A cold cache's base has no state: start from the pass's own initial
+                    // state (a float16 one when the layer stores float16), so the rebuilt
+                    // state keeps the storage dtype (Codex P2, #1697).
+                    state: base[1] ?? recState, useKernel: kernelOK)
+                let conv =
+                    window > 0
+                    ? contiguous(convInput[0..., rows ..< (rows + window), 0...]) : nil
+                return [conv, state]
+            }
         }
     }
 
@@ -1113,6 +1129,13 @@ public enum Qwen35Language {
         /// one dispatch, bit-identical). Off by default (numen-tech/gemma4-qat#2178 item 2c).
         public var fusesResidualRMSNorm = false
 
+        /// Run a GDN layer's recorded speculative-verify step (2 to `compiledVerifyMaxRows` rows,
+        /// `MambaCache.isRecordingRollback`) as one compiled trace, as single-token decode already
+        /// is. The trace returns the rollback inputs, and the rebuild closure is made outside it.
+        /// Off by default (numen-tech/gemma4-qat#2178 item 2a, a spike).
+        public var compilesVerifyStep = false
+        static let compiledVerifyMaxRows = 8
+
         @ModuleInfo(key: "self_attn") var selfAttn: Attention?
         @ModuleInfo(key: "linear_attn") var linearAttn: GatedDeltaNet?
 
@@ -1177,7 +1200,8 @@ public enum Qwen35Language {
             cache: KVCache?,
             positionIds: MLXArray?,
             checkpointAfter: Int?,
-            allowCompiledDecode: Bool
+            allowCompiledDecode: Bool,
+            allowCompiledVerify: Bool = false
         ) -> MLXArray {
             let canCompile =
                 allowCompiledDecode && allowsCompiledDecode && !training
@@ -1190,6 +1214,16 @@ public enum Qwen35Language {
                 mambaCache[0] != nil, mambaCache[1] != nil
             {
                 return decodeLinearLayer(x, cache: mambaCache)
+            }
+
+            if compilesVerifyStep, isLinear, allowCompiledVerify, allowsCompiledDecode, !training,
+                supportsExactCompiledDecode(x.dtype), x.dim(0) == 1,
+                (2 ... Self.compiledVerifyMaxRows).contains(x.dim(1)),
+                ssmMask == nil, checkpointAfter == nil, supportsCompiledDecode,
+                let mambaCache = cache as? MambaCache, mambaCache.isRecordingRollback,
+                mambaCache[0] != nil, mambaCache[1] != nil
+            {
+                return verifyLinearLayer(x, cache: mambaCache)
             }
 
             let r: MLXArray
@@ -1243,6 +1277,38 @@ public enum Qwen35Language {
             return mlp is MLP
         }
 
+        private let compiledLinearVerify: CompiledTrace<DecoderLayer> = CompiledTrace(
+            state: { layer in [layer] + (layer.linearAttn?.fusedProjectionTraceState ?? []) },
+            body: { layer, arguments in
+                let attn = layer.linearAttn!
+                let result = attn.forward(
+                    layer.inputLayerNorm(arguments[0]), convState: arguments[1],
+                    recState: arguments[2], mask: nil, recordRollback: true)
+                let (h, postNormed) = layer.residualAndPostNorm(arguments[0], result.output)
+                let out = h + layer.mlpForward(postNormed, allowCompiledDecode: false)
+                return [out, result.convState, result.recurrentState] + result.rollbackInputs!
+            })
+
+        var compiledVerifyIsCompiled: Bool { compiledLinearVerify.isCompiled }
+
+        /// The eager recorded path, step for step, with the GDN layer and its MLP in one trace:
+        /// the cache's state and rollback record are written outside it, as `callAsFunction` of
+        /// the GDN writes them.
+        private func verifyLinearLayer(_ x: MLXArray, cache: MambaCache) -> MLXArray {
+            let attn = linearAttn!
+            let recState = cache[1]!
+            let o = compiledLinearVerify(self, [x, cache[0]!, recState])
+            cache.recordRollback(
+                rows: x.dim(1),
+                rebuild: attn.rollbackRebuild(
+                    kNormed: o[3], v: o[4], g: o[5], beta: o[6], convInput: o[7],
+                    initialState: recState, useKernel: !attn.training))
+            cache.replaceState(
+                conv: attn.convKernelSize > 1 ? o[1] : nil, recurrent: o[2],
+                advancedBy: x.dim(1))
+            return o[0]
+        }
+
         private func decodeLinearLayer(_ x: MLXArray, cache: MambaCache) -> MLXArray {
             let outputs = compiledLinearLayer(self, [x, cache[0]!, cache[1]!])
             cache.replaceState(conv: outputs[1], recurrent: outputs[2], advancedBy: 1)
@@ -1293,7 +1359,7 @@ public enum Qwen35Language {
         }
 
         /// `h = x + r` and `postAttentionLayerNorm(h)`, fused when `fusesResidualRMSNorm` is on.
-        private func residualAndPostNorm(_ x: MLXArray, _ r: MLXArray) -> (MLXArray, MLXArray) {
+        func residualAndPostNorm(_ x: MLXArray, _ r: MLXArray) -> (MLXArray, MLXArray) {
             if fusesResidualRMSNorm {
                 return residualRMSNorm(x, r, norm: postAttentionLayerNorm)
             }
@@ -1301,7 +1367,7 @@ public enum Qwen35Language {
             return (h, postAttentionLayerNorm(h))
         }
 
-        private func mlpForward(_ x: MLXArray, allowCompiledDecode: Bool) -> MLXArray {
+        func mlpForward(_ x: MLXArray, allowCompiledDecode: Bool) -> MLXArray {
             if let moe = mlp as? SparseMoeBlock, type(of: moe) == SparseMoeBlock.self {
                 return allowCompiledDecode ? moe(x) : moe.forward(x)
             }
@@ -1435,6 +1501,16 @@ public enum Qwen35Language {
                         || kvCache is TurboQuantKVCache
                 }
 
+            // A recorded speculative verify step (numen-tech/gemma4-qat#2178 item 2a): the same
+            // model-level conditions as compiled decode, but several rows and the attention
+            // layers' causal mask (which no GDN layer reads). Each layer opts in on its own.
+            let allowVerifyCompilation =
+                useCompiledDecode && Qwen35OpCostProbe.mark == nil && type(of: self) == Model.self
+                && !training && inputsEmbeds == nil
+                && supportsExactCompiledDecode(hiddenStates.dtype)
+                && hiddenStates.dim(0) == 1 && hiddenStates.dim(1) > 1
+                && ssmMask == nil && checkpointAfter == nil
+
             for (index, layer) in layers.enumerated() {
                 let layerSSMMask = layer.isLinear ? ssmMask : nil
                 if type(of: layer) == DecoderLayer.self {
@@ -1445,7 +1521,8 @@ public enum Qwen35Language {
                         cache: cacheArray?[index],
                         positionIds: positionIds,
                         checkpointAfter: checkpointAfter,
-                        allowCompiledDecode: allowLayerCompilation)
+                        allowCompiledDecode: allowLayerCompilation,
+                        allowCompiledVerify: allowVerifyCompilation)
                 } else {
                     hiddenStates = layer(
                         hiddenStates,
