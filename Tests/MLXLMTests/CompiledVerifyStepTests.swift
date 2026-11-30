@@ -1,8 +1,9 @@
 // Copyright © 2026 Apple Inc.
 //
 // A GDN layer's recorded speculative-verify step, compiled (numen-tech/gemma4-qat#2178 item 2a),
-// must match the eager recorded step bit for bit: the layer output, the new conv and recurrent
-// states, and the state the rollback record rebuilds after every shorter prefix.
+// must match the eager recorded step bit for bit at every admitted row count (2 to 8): the layer
+// output, the new conv and recurrent states, and the state the rollback record rebuilds after
+// every shorter prefix.
 
 import Foundation
 import MLX
@@ -82,7 +83,7 @@ final class CompiledVerifyStepTests: XCTestCase {
             stock.train(false)
             compiled.train(false)
             compiled.compilesVerifyStep = true
-            for rows in [2, 3, 4] {
+            for rows in 2 ... Qwen35Language.DecoderLayer.compiledVerifyMaxRows {
                 for kept in 1 ... rows {
                     let label = "hidden \(hidden) rows \(rows) kept \(kept)"
                     let e = run(stock, rows: rows, kept: kept, hidden: hidden)
