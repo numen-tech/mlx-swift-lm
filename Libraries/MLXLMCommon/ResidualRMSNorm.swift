@@ -22,6 +22,13 @@ public protocol ResidualRMSNormFusing: AnyObject {
 /// The fused kernel takes only the case that `MLXFast.rmsNorm` runs as written: `x` and `r` of one
 /// shape, `x`, `r` and a 1-D `weight` of one floating dtype, a last axis of at least 8 that matches
 /// `weight`, on the GPU. Anything else returns the two ops unfused.
+///
+/// Limits (Apple GPUs, Metal only):
+/// - The looped kernel's 1024-thread threadgroup matches mlx's `rms_looped` launch where that
+///   pipeline's maximum is 1024. The bit-equality tests have run on an M3 Max only.
+/// - The device check runs when a graph is built. A compiled trace that inlines this call keeps
+///   the route it was traced with, so a caller that traces on the GPU and later replays the same
+///   trace under a CPU default device must invalidate it first.
 public func residualRMSNorm(
     _ x: MLXArray, _ r: MLXArray, weight: MLXArray, eps: Float
 ) -> (sum: MLXArray, normed: MLXArray) {
@@ -49,6 +56,11 @@ public func residualRMSNorm(
         // at `RMS_N_READS` elements per thread.
         let needed = (axis + ResidualRMSNormKernels.nReads - 1) / ResidualRMSNormKernels.nReads
         threadgroup = 32 * ((needed + 31) / 32)
+    }
+    // No rows, or a grid wider than the kernel launch takes (an Int32), keeps the two ops.
+    guard rows > 0, rows * threadgroup <= Int(Int32.max) else {
+        let h = x + r
+        return (h, MLXFast.rmsNorm(h, weight: weight, eps: eps))
     }
     let kernel = ResidualRMSNormKernels.shared.kernel(looped: looped, eps: eps)
     let out = kernel(

@@ -80,6 +80,11 @@ final class ResidualRMSNormTests: XCTestCase {
         let (sum, normed) = residualRMSNorm(x, x, weight: w, eps: 1e-5)
         assertBitEqual(sum, x + x, "narrow sum")
         assertBitEqual(normed, MLXFast.rmsNorm(x + x, weight: w, eps: 1e-5), "narrow norm")
+        let empty = MLXArray.zeros([0, 64]).asType(.float16)
+        let ew = MLXArray.ones([64]).asType(.float16)
+        let (esum, enormed) = residualRMSNorm(empty, empty, weight: ew, eps: 1e-5)
+        XCTAssertEqual(esum.shape, [0, 64])
+        XCTAssertEqual(enormed.shape, [0, 64])
         Device.withDefaultDevice(.cpu) {
             let x = MLXRandom.normal([2, 64])
             let w = MLXArray.ones([64])
