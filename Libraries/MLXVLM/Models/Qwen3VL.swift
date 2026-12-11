@@ -383,6 +383,11 @@ public struct Qwen3VLConfiguration: Codable, Sendable {
         public var hiddenAct: String { _hiddenAct ?? "gelu_pytorch_tanh" }
         private let _deepstackVisualIndexes: [Int]?
         public var deepstackVisualIndexes: [Int] { _deepstackVisualIndexes ?? [] }
+        /// Whether the patch embedding is a linear layer over the unfolded patch, in the Conv3d
+        /// weight's own (T, H, W, C) order, in place of the Conv3d (see ``Qwen3VLTowerPack``).
+        /// Not read from `vision_config`: the model's configuration sets it from the pack form the
+        /// checkpoint declares. `false` for every stock checkpoint.
+        public var usesLinearPatchEmbed = false
 
         enum CodingKeys: String, CodingKey {
             case modelType = "model_type"
@@ -571,7 +576,9 @@ enum Qwen3VLVision {
     }
 
     final class PatchEmbed: Module, UnaryLayer {
-        @ModuleInfo(key: "proj") var proj: Conv3d
+        /// The Conv3d of a stock checkpoint, or (`linear`) a `Linear` over the unfolded patch,
+        /// which a quantized tower pack stores as an affine-quantized linear.
+        @ModuleInfo(key: "proj") var proj: Module
 
         let patchSize: Int
         let temporalPatchSize: Int
@@ -582,21 +589,35 @@ enum Qwen3VLVision {
             patchSize: Int,
             temporalPatchSize: Int,
             inChannels: Int,
-            hiddenSize: Int
+            hiddenSize: Int,
+            linear: Bool = false
         ) {
             self.patchSize = patchSize
             self.temporalPatchSize = temporalPatchSize
             self.inChannels = inChannels
             self.hiddenSize = hiddenSize
 
-            let kernel = IntOrTriple([temporalPatchSize, patchSize, patchSize])
-            _proj.wrappedValue = Conv3d(
-                inputChannels: inChannels,
-                outputChannels: hiddenSize,
-                kernelSize: kernel,
-                stride: kernel,
-                bias: true
-            )
+            if linear {
+                _proj.wrappedValue = Linear(
+                    temporalPatchSize * patchSize * patchSize * inChannels, hiddenSize, bias: true)
+            } else {
+                let kernel = IntOrTriple([temporalPatchSize, patchSize, patchSize])
+                _proj.wrappedValue = Conv3d(
+                    inputChannels: inChannels,
+                    outputChannels: hiddenSize,
+                    kernelSize: kernel,
+                    stride: kernel,
+                    bias: true
+                )
+            }
+        }
+
+        /// The float dtype the layer computes in, or `nil` when its weight does not say: a
+        /// quantized linear's `weight` holds the packed codes (uint32).
+        var floatDType: DType? {
+            if let conv = proj as? Conv3d { return conv.weight.dtype }
+            if proj is Quantized { return nil }
+            return (proj as? Linear)?.weight.dtype
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -608,9 +629,17 @@ enum Qwen3VLVision {
                 patchSize
             ).movedAxis(source: 1, destination: 4)
 
-            states = proj(states)
-            states = states.reshaped(-1, hiddenSize)
-            return states
+            if let conv = proj as? Conv3d {
+                states = conv(states)
+                return states.reshaped(-1, hiddenSize)
+            }
+            // The unfolded patch in the Conv3d weight's own (T, H, W, C) order: the linear's
+            // weight is that weight reshaped to [hidden, T * H * W * C].
+            states = states.reshaped(-1, temporalPatchSize * patchSize * patchSize * inChannels)
+            guard let linear = proj as? Linear else {
+                fatalError("Qwen3VL patch embed: proj is neither a Conv3d nor a Linear")
+            }
+            return linear(states)
         }
     }
 
@@ -784,7 +813,8 @@ enum Qwen3VLVision {
                 patchSize: config.patchSize,
                 temporalPatchSize: config.temporalPatchSize,
                 inChannels: config.inChannels,
-                hiddenSize: config.hiddenSize)
+                hiddenSize: config.hiddenSize,
+                linear: config.usesLinearPatchEmbed)
 
             let headDim = config.hiddenSize / config.numHeads
             _rotaryEmbedding.wrappedValue = VisionRotaryEmbedding(dimension: headDim / 2)
@@ -1010,11 +1040,24 @@ enum Qwen3VLVision {
                 value: MLXArray(0, dtype: cumSum.dtype))
         }
 
-        func callAsFunction(_ pixelValues: MLXArray, gridTHW: [THW]) -> (MLXArray, [MLXArray]) {
+        /// The dtype pixels are cast to: the tower's float dtype. A quantized patch embed's
+        /// `weight` is packed uint32, so the position table says it there.
+        var pixelDType: DType {
+            patchEmbed.floatDType ?? posEmbed.weight.dtype
+        }
+
+        /// - Parameter evalEveryBlocks: 0 (the default) builds the whole tower as one lazy graph,
+        ///   which the caller evaluates. N > 0 evaluates the residual stream after the embeddings
+        ///   and after every N blocks, so the intermediates of earlier blocks are released before
+        ///   later ones allocate: same values, a lower peak, some more time (one commit a stage).
+        func callAsFunction(
+            _ pixelValues: MLXArray, gridTHW: [THW], evalEveryBlocks: Int = 0
+        ) -> (MLXArray, [MLXArray]) {
             var hiddenStates = patchEmbed(pixelValues)
 
             let posEmbeds = positionalEmbeddings(gridTHW)
             hiddenStates = hiddenStates + posEmbeds
+            if evalEveryBlocks > 0 { eval(hiddenStates) }
 
             let rotaryEmbeds = rotaryPositionEmbedding(gridTHW)
             let cuSeqlens = cumulativeSequenceLengths(gridTHW)
@@ -1026,6 +1069,11 @@ enum Qwen3VLVision {
                 if let dsIndex = deepstackVisualIndexes.firstIndex(of: index) {
                     let feature = deepstackMergers[dsIndex](hiddenStates)
                     deepstackOutputs.append(feature)
+                }
+                if evalEveryBlocks > 0, (index + 1) % evalEveryBlocks == 0 {
+                    // The deepstack features read this block's output, so they go in the same
+                    // evaluation; otherwise each would hold its block's graph until the end.
+                    eval([hiddenStates] + deepstackOutputs)
                 }
             }
 
@@ -1041,7 +1089,9 @@ enum Qwen3VLVision {
                 if key.contains("position_ids") {
                     continue
                 } else if key.contains("patch_embed.proj.weight") {
-                    if value.ndim == 5 && value.dim(-1) == config.inChannels {
+                    // A linear patch embed (2-D, float or packed) is stored as it loads; only a
+                    // 5-D Conv3d weight in PyTorch's channel-first order is transposed.
+                    if value.ndim != 5 || value.dim(-1) == config.inChannels {
                         sanitized[key] = value
                     } else {
                         sanitized[key] = value.transposed(0, 2, 3, 4, 1)
@@ -1055,6 +1105,66 @@ enum Qwen3VLVision {
 
         func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
             Self.sanitize(weights: weights, config: config)
+        }
+    }
+}
+
+// MARK: - Quantized tower pack
+
+/// The pack form of a Qwen3-VL vision tower whose linears, patch embed included, are
+/// affine-quantized (`numen_vision_tower` in `config.json`, written by the pack builder).
+///
+/// The patch embed of such a pack is a linear layer over the unfolded patch (`patch_embed`
+/// `"linear"`), its weight the Conv3d weight `[out, T, H, W, C]` reshaped to `[out, T*H*W*C]`
+/// (`patch_embed_input_order` `"T,H,W,C"`), so the tower runs the same arithmetic as the Conv3d
+/// in another kernel. Decoding fails on any other form: a build that cannot run a pack's tower
+/// must not load it as something else.
+public struct Qwen3VLTowerPack: Codable, Sendable, Equatable {
+    public static let linearPatchEmbed = "linear"
+    public static let patchEmbedInputOrder = "T,H,W,C"
+    public static let affineMode = "affine"
+
+    public let bits: Int
+    public let groupSize: Int
+    public let mode: String
+    public let patchEmbed: String
+    public let patchEmbedInputOrder: String
+
+    enum CodingKeys: String, CodingKey {
+        case bits
+        case groupSize = "group_size"
+        case mode
+        case patchEmbed = "patch_embed"
+        case patchEmbedInputOrder = "patch_embed_input_order"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bits = try container.decode(Int.self, forKey: .bits)
+        groupSize = try container.decode(Int.self, forKey: .groupSize)
+        mode = try container.decode(String.self, forKey: .mode)
+        patchEmbed = try container.decode(String.self, forKey: .patchEmbed)
+        patchEmbedInputOrder = try container.decode(String.self, forKey: .patchEmbedInputOrder)
+        // The setting must be one MLX's affine quantization runs. Whether the file's tower is
+        // really quantized so is the loader's to check: this type only selects the tower's form.
+        guard (2 ... 8).contains(bits), groupSize > 0, mode == Self.affineMode else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .bits, in: container,
+                debugDescription:
+                    "unsupported numen_vision_tower quantization: bits \(bits), group_size "
+                    + "\(groupSize), mode \"\(mode)\"")
+        }
+        guard patchEmbed == Self.linearPatchEmbed else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .patchEmbed, in: container,
+                debugDescription: "unsupported numen_vision_tower patch_embed \"\(patchEmbed)\"")
+        }
+        guard patchEmbedInputOrder == Self.patchEmbedInputOrder else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .patchEmbedInputOrder, in: container,
+                debugDescription:
+                    "unsupported numen_vision_tower patch_embed_input_order "
+                    + "\"\(patchEmbedInputOrder)\"")
         }
     }
 }
@@ -1761,7 +1871,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
     private func visionInputs(_ input: LMInput) throws -> VisionInputs {
         var result = VisionInputs()
 
-        let dtype = visionModel.patchEmbed.proj.weight.dtype
+        let dtype = visionModel.pixelDType
         var pixelParts: [MLXArray] = []
 
         if let image = input.image {
