@@ -36,7 +36,11 @@ final class Qwen35ContinuationTests: XCTestCase {
         return withRandomState(MLXRandom.RandomState(seed: 1)) { Qwen35MoE(config) }
     }
 
-    private static func tinyConfiguration(moe: Bool) throws -> Qwen35Configuration {
+    /// - Parameter towerPack: a `numen_vision_tower` block's JSON, for the quantized-tower form.
+    static func tinyConfiguration(moe: Bool, towerPack: String? = nil) throws
+        -> Qwen35Configuration
+    {
+        let towerPackEntry = towerPack.map { "\"numen_vision_tower\": \($0)," } ?? ""
         let experts =
             moe
             ? """
@@ -48,6 +52,7 @@ final class Qwen35ContinuationTests: XCTestCase {
         let json = """
             {
                 "model_type": "qwen3_5_vl",
+                \(towerPackEntry)
                 "image_token_id": 500,
                 "video_token_id": 501,
                 "vision_start_token_id": 502,

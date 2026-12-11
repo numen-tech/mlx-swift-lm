@@ -653,7 +653,7 @@ public final class Qwen3VLMoE: Module, VLMModel, KVCacheDimensionProvider {
         var imageFrames: [THW]? = nil
         var videoFrames: [THW]? = nil
 
-        let dtype = visionModel.patchEmbed.proj.weight.dtype
+        let dtype = visionModel.pixelDType
         var pixelParts: [MLXArray] = []
 
         if let image = input.image {

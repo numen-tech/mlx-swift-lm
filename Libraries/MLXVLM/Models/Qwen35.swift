@@ -213,7 +213,16 @@ public struct Qwen35Configuration: Codable, Sendable {
     public typealias VisionConfiguration = Qwen3VLConfiguration.VisionConfiguration
 
     public let textConfiguration: TextConfiguration
-    public let visionConfiguration: VisionConfiguration
+    private let _visionConfiguration: VisionConfiguration
+    /// `vision_config`, with the patch-embed form the pack declares (``visionTowerPack``).
+    public var visionConfiguration: VisionConfiguration {
+        var configuration = _visionConfiguration
+        configuration.usesLinearPatchEmbed = visionTowerPack != nil
+        return configuration
+    }
+    /// The quantized-tower pack form (`numen_vision_tower`), or `nil` for a float tower with the
+    /// stock Conv3d patch embed. A block this build cannot run fails the decode.
+    public let visionTowerPack: Qwen3VLTowerPack?
     public let modelType: String
     private let _ignoreIndex: Int?
     public var ignoreIndex: Int { _ignoreIndex ?? -100 }
@@ -236,7 +245,8 @@ public struct Qwen35Configuration: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case textConfiguration = "text_config"
-        case visionConfiguration = "vision_config"
+        case _visionConfiguration = "vision_config"
+        case visionTowerPack = "numen_vision_tower"
         case modelType = "model_type"
         case _ignoreIndex = "ignore_index"
         case _imageTokenId = "image_token_id"
@@ -1826,6 +1836,12 @@ public class Qwen35: Module, VLMModel {
     public let config: Qwen35Configuration
     private let onDemandVision: OnDemandComponent<Qwen35Vision>
 
+    /// How often the vision tower evaluates its residual stream: 0 (the default) leaves the
+    /// tower one lazy graph; N > 0 evaluates after the embeddings and after every N blocks, which
+    /// lowers the tower's peak memory for the same values. Set it before the first image turn and
+    /// from the context that runs the model.
+    public var visionEvalEveryBlocks = 0
+
     public init(_ config: Qwen35Configuration) {
         self.config = config
         _visionModel.wrappedValue = Qwen3VLVision.VisionModel(config.visionConfiguration)
@@ -1929,11 +1945,12 @@ public class Qwen35: Module, VLMModel {
                 .nilIfEmpty
         {
             let vision = try vision()
-            let typedPixels = concatenated(pixelParts).asType(vision.patchEmbed.proj.weight.dtype)
+            let typedPixels = concatenated(pixelParts).asType(vision.pixelDType)
             pixelValues = typedPixels
             let inputIds = input.text.tokens
             let textEmbeds = languageModel.model.embedTokens(inputIds)
-            let (visionHidden, _) = vision(typedPixels, gridTHW: frames)
+            let (visionHidden, _) = vision(
+                typedPixels, gridTHW: frames, evalEveryBlocks: visionEvalEveryBlocks)
             let visionFeatures = visionHidden.asType(textEmbeds.dtype)
 
             let mergedEmbeds = try mergeInputIdsWithImageFeatures(
