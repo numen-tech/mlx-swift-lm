@@ -1877,12 +1877,12 @@ public class Qwen35: Module, VLMModel {
         imageTokenIndex: Int,
         videoTokenIndex: Int
     ) throws -> MLXArray {
-        let imageMask = (inputIds .== MLXArray(imageTokenIndex))
-        let videoMask = (inputIds .== MLXArray(videoTokenIndex))
-        let specialMask = imageMask .|| videoMask
-
-        // Read back one bool per token, not per hidden element, and scatter whole rows.
-        let visualIndices = nonZero(specialMask)
+        // The visual token positions, found on the host from the token ids themselves (see
+        // "Host reads" in QwenVL.swift), and whole rows scattered by them. A device-side
+        // comparison read back here would be a wait on the GPU between the tower and the
+        // language model, and a refused one would leave these indices to garbage.
+        let visualIndices = QwenVL.hostPositions(
+            of: [imageTokenIndex, videoTokenIndex], in: inputIds)
 
         let hiddenSize = inputEmbeds.dim(-1)
         guard visualIndices.count * hiddenSize == imageFeatures.size else {
@@ -1896,16 +1896,6 @@ public class Qwen35: Module, VLMModel {
             imageFeatures.reshaped([visualIndices.count, hiddenSize])
 
         return result.reshaped(inputEmbeds.shape)
-    }
-
-    private func nonZero(_ mask: MLXArray) -> [Int] {
-        let values = mask.asArray(Bool.self)
-        var indices: [Int] = []
-        indices.reserveCapacity(values.count)
-        for (idx, value) in values.enumerated() where value {
-            indices.append(idx)
-        }
-        return indices
     }
 
     private func combinedFrames(imageFrames: [THW]?, videoFrames: [THW]?) -> [THW] {
@@ -2136,7 +2126,7 @@ public class Qwen35: Module, VLMModel {
         // after this remainder `tailCacheOffset = P + remainderLength`, so the
         // delta the tail needs is the offset-frame `getRopeIndex` delta minus
         // `P` (which `getRopeIndex` implicitly counted into `remainderLength`).
-        let resumeDelta = ropeDeltas - MLXArray(Int32(cacheOffset))
+        let resumeDelta = QwenVL.offsetRelative(ropeDeltas: ropeDeltas, cacheOffset: cacheOffset)
         var resumeState = lastOutput.state ?? state ?? LMOutput.State()
         resumeState[precomputedPositionIdsKey] = nil
         resumeState[ropeDeltasKey] = resumeDelta

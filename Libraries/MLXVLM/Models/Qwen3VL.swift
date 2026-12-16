@@ -213,8 +213,12 @@ public struct Qwen3VLProcessor: UserInputProcessor {
             }
         }
 
-        let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
-        let mask = ones(like: promptArray).asType(.int8)
+        // Both built from Swift values in their final shape: the model reads the token ids and
+        // the mask on the host during its prefill (`MLXArray.hostIntegers`, `hostIsOne`), and a
+        // lazy array (`expandedDimensions`, `ones(like:)` cast on the device) is first
+        // evaluated at that read, in the middle of the pass.
+        let promptArray = MLXArray(promptTokens, [1, promptTokens.count])
+        let mask = MLXArray.hostOnesMask(count: promptTokens.count)
 
         return LMInput(
             text: .init(tokens: promptArray, mask: mask),
@@ -697,7 +701,7 @@ enum Qwen3VLVision {
 
         func callAsFunction(
             _ x: MLXArray,
-            cuSeqlens: MLXArray,
+            cuSeqlens: [Int],
             rotaryPosEmb: MLXArray
         ) -> MLXArray {
             let sequenceLength = x.dim(0)
@@ -722,11 +726,13 @@ enum Qwen3VLVision {
             // attended independently instead of materializing a dense [L, L] additive mask
             // over the joint sequence (memory O((sum L_i)^2) for math that never crosses an
             // image boundary). Mirrors mlx-vlm's Python implementation.
-            let seqlens = cuSeqlens.asArray(Int.self)
+            // `cuSeqlens` is host data (`cumulativeSequenceLengths`): reading it back from the
+            // device here was one command buffer and one wait a block, and a refused one left
+            // the ranges below to garbage (see "Host reads" in QwenVL.swift).
             var attendedParts: [MLXArray] = []
-            for idx in 1 ..< seqlens.count {
-                let start = seqlens[idx - 1]
-                let end = seqlens[idx]
+            for idx in 1 ..< cuSeqlens.count {
+                let start = cuSeqlens[idx - 1]
+                let end = cuSeqlens[idx]
                 guard end > start else { continue }
                 attendedParts.append(
                     Qwen3VLVision.ensureFusedSDPA(
@@ -778,7 +784,7 @@ enum Qwen3VLVision {
 
         func callAsFunction(
             _ hiddenStates: MLXArray,
-            cuSeqlens: MLXArray,
+            cuSeqlens: [Int],
             rotaryPosEmb: MLXArray
         ) -> MLXArray {
             var states = hiddenStates
@@ -1018,26 +1024,17 @@ enum Qwen3VLVision {
             return concatenated(resultEmbeds, axis: 0)
         }
 
-        private func cumulativeSequenceLengths(_ grids: [THW]) -> MLXArray {
-            var seqLengths: [MLXArray] = []
-
+        /// The patch-row boundaries of each frame, `[0, n0, n0 + n1, ...]`, as host integers:
+        /// they depend only on the grids, and every block's attention slices by them.
+        static func cumulativeSequenceLengths(_ grids: [THW]) -> [Int] {
+            var boundaries = [0]
             for grid in grids {
                 let perFrame = grid.h * grid.w
-                let repeated = tiled(MLXArray(perFrame), repetitions: [grid.t])
-                seqLengths.append(repeated)
+                for _ in 0 ..< grid.t {
+                    boundaries.append(boundaries[boundaries.count - 1] + perFrame)
+                }
             }
-
-            guard !seqLengths.isEmpty else {
-                return MLXArray(0, dtype: .int32)
-            }
-
-            let concatSeqLengths = concatenated(seqLengths).asType(.int32)
-
-            let cumSum = concatSeqLengths.cumsum()
-
-            return padded(
-                cumSum, widths: [IntOrPair((1, 0))], mode: .constant,
-                value: MLXArray(0, dtype: cumSum.dtype))
+            return boundaries
         }
 
         /// The dtype pixels are cast to: the tower's float dtype. A quantized patch embed's
@@ -1060,7 +1057,7 @@ enum Qwen3VLVision {
             if evalEveryBlocks > 0 { eval(hiddenStates) }
 
             let rotaryEmbeds = rotaryPositionEmbedding(gridTHW)
-            let cuSeqlens = cumulativeSequenceLengths(gridTHW)
+            let cuSeqlens = Self.cumulativeSequenceLengths(gridTHW)
 
             var deepstackOutputs: [MLXArray] = []
 
@@ -1612,31 +1609,61 @@ extension Qwen3VLLanguage {
         var mropePositionDeltas: [Int] = []
         let mask = attentionMask ?? ones(like: inputIds)
 
+        // Everything this function branches on is read from the caller's token ids and padding
+        // mask and computed on the host (see "Host reads" in QwenVL.swift). It used to read
+        // device-side comparisons, sums and maxima back, each one a command buffer and a wait
+        // in the middle of the pass; a refused one left the counts and offsets below to garbage.
+        let hostIds = inputIds.hostIntegers
+        // The mask's "equals one" bits, one row a batch item; a mask of one row or one column
+        // covers every row or position, as it broadcast against the ids on the device.
+        let hostKeep: [Bool]? = attentionMask.map { mask in
+            let bits = mask.hostIsOne
+            let rows = mask.ndim > 1 ? mask.dim(0) : 1
+            let columns = mask.ndim > 0 ? mask.dim(-1) : 1
+            precondition(
+                bits.count == rows * columns && (rows == 1 || rows == batchSize)
+                    && (columns == 1 || columns == seqLength),
+                "getRopeIndex: a mask of shape \(mask.shape) does not cover [\(batchSize), \(seqLength)] token ids")
+            return (0 ..< batchSize * seqLength).map { index in
+                let row = rows == 1 ? 0 : index / seqLength
+                let column = columns == 1 ? 0 : index % seqLength
+                return bits[row * columns + column]
+            }
+        }
+
         // Process each batch item (assume batch=1 for now)
         for batchIdx in 0 ..< batchSize {
-            var batchInputIds = inputIds[batchIdx, 0...]
+            // The row's token ids, padding masked out to zero.
+            let row = batchIdx * seqLength ..< (batchIdx + 1) * seqLength
+            var inputTokens = Array(hostIds[row])
+            if let hostKeep {
+                for (offset, keep) in hostKeep[row].enumerated() where !keep {
+                    inputTokens[offset] = 0
+                }
+            }
 
-            // Mask out padding - use where from MLX module
-            batchInputIds = `where`(
-                mask[batchIdx, 0...] .== 1, batchInputIds, zeros(like: batchInputIds))
-
-            // Count images and videos in this sequence
-            let visionStartMask = (batchInputIds .== MLXArray(visionStartTokenId))
-            let visionStartWeighted = `where`(
-                visionStartMask, MLXArray(0 ..< seqLength), zeros(like: batchInputIds))
-            let visionStartIdx = argMax(visionStartWeighted).item(Int.self)
+            // The last vision-start token, zero when there is none (what an argmax over the
+            // start positions, zero elsewhere, gives).
+            let visionStartIdx = inputTokens.lastIndex(of: visionStartTokenId) ?? 0
 
             guard visionStartIdx < seqLength - 1 else {
                 continue  // No vision tokens
             }
 
-            let imageNums = ((batchInputIds .== MLXArray(imageTokenId)).asType(.int32).sum()).item(
-                Int.self)
-            let videoNums = ((batchInputIds .== MLXArray(videoTokenId)).asType(.int32).sum()).item(
-                Int.self)
+            // Count images and videos in this sequence
+            let imageNums = inputTokens.lazy.filter { $0 == imageTokenId }.count
+            let videoNums = inputTokens.lazy.filter { $0 == videoTokenId }.count
 
-            let inputTokens = batchInputIds.asArray(Int32.self).map { Int($0) }
             var llmPosIdsList: [MLXArray] = []
+            // The largest position of the block appended last, and of every block: what reading
+            // `llmPosIdsList.last.max()` and the concatenation's `max()` back gave.
+            var lastBlockMax: Int?
+            var largestPosition: Int?
+            func appended(_ positions: MLXArray, max blockMax: Int) {
+                llmPosIdsList.append(positions)
+                lastBlockMax = blockMax
+                largestPosition = Swift.max(largestPosition ?? blockMax, blockMax)
+            }
 
             var st = 0
             var remainImages = imageNums
@@ -1683,13 +1710,7 @@ extension Qwen3VLLanguage {
                 let llmGridW = w / spatialMergeSize
 
                 // Calculate starting index
-                let stIdx: Int
-                if let lastArray = llmPosIdsList.last {
-                    let maxVal = lastArray.max().item(Int.self)
-                    stIdx = maxVal + 1
-                } else {
-                    stIdx = 0
-                }
+                let stIdx = lastBlockMax.map { $0 + 1 } ?? 0
 
                 // Add text tokens before this visual block
                 let textLen = ed - st
@@ -1697,7 +1718,7 @@ extension Qwen3VLLanguage {
                     var index = MLXArray(0 ..< textLen).reshaped([1, textLen])
                     index = broadcast(index, to: [3, textLen])
                     index = index + MLXArray(stIdx)
-                    llmPosIdsList.append(index)
+                    appended(index, max: stIdx + textLen - 1)
                 }
 
                 // Add 3D position IDs for visual tokens
@@ -1716,29 +1737,30 @@ extension Qwen3VLLanguage {
                 wIndex = wIndex.flattened()
 
                 let visualPosIds = stacked([tIndex, hIndex, wIndex]) + MLXArray(textLen + stIdx)
-                llmPosIdsList.append(visualPosIds)
+                if llmGridT * llmGridH * llmGridW > 0 {
+                    appended(
+                        visualPosIds,
+                        max: Swift.max(llmGridT, llmGridH, llmGridW) - 1 + textLen + stIdx)
+                } else {
+                    // A grid with no merged patch adds no position and moves no maximum.
+                    llmPosIdsList.append(visualPosIds)
+                }
 
                 st = ed + llmGridT * llmGridH * llmGridW
             }
 
             // Add remaining text tokens after last visual block
             if st < inputTokens.count {
-                let stIdx: Int
-                if let lastArray = llmPosIdsList.last {
-                    let maxVal = lastArray.max().item(Int.self)
-                    stIdx = maxVal + 1
-                } else {
-                    stIdx = 0
-                }
+                let stIdx = lastBlockMax.map { $0 + 1 } ?? 0
 
                 let textLen = inputTokens.count - st
                 var tIndex = MLXArray(0 ..< textLen).reshaped([1, textLen])
                 tIndex = broadcast(tIndex, to: [3, textLen])
-                llmPosIdsList.append(tIndex + MLXArray(stIdx))
+                appended(tIndex + MLXArray(stIdx), max: stIdx + textLen - 1)
             }
 
             // Concatenate all position IDs for this batch item
-            if !llmPosIdsList.isEmpty {
+            if !llmPosIdsList.isEmpty, let largestPosition {
                 var llmPositions = concatenated(llmPosIdsList, axis: 1)  // [3, seq]
                 // Shift the whole batch item into the anchor frame. Applied to
                 // `llmPositions` (not just the final array) so `maxPosId` below
@@ -1759,7 +1781,7 @@ extension Qwen3VLLanguage {
                 // Replace this batch's position IDs (assumes batch size = 1)
                 positionIds = newPositions
 
-                let maxPosId = llmPositions.max().item(Int.self)
+                let maxPosId = largestPosition + positionOffset
                 mropePositionDeltas.append(maxPosId + 1 - inputTokens.count)
             }
         }
@@ -1767,7 +1789,8 @@ extension Qwen3VLLanguage {
         // Python always returns deltas array (zeros for text-only, computed values for multimodal)
         let deltas: MLXArray
         if mropePositionDeltas.isEmpty {
-            deltas = MLXArray.zeros([batchSize], dtype: .int32)
+            // Host data like the other branch's: a continuation reads these back.
+            deltas = MLXArray([Int32](repeating: 0, count: batchSize))
         } else {
             deltas = MLXArray(mropePositionDeltas.map { Int32($0) })
         }
@@ -1804,14 +1827,12 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         imageTokenIndex: Int,
         videoTokenIndex: Int
     ) throws -> (MLXArray, [Int]) {
-        let imageMask = (inputIds .== MLXArray(imageTokenIndex))
-        let videoMask = (inputIds .== MLXArray(videoTokenIndex))
-        let specialMask = (imageMask .|| videoMask)
-
         // Flat positions of the visual tokens, the same indexing `applyDeepstack` scatters
-        // by. Everything below derives from these: broadcasting the mask across the hidden
-        // dimension only to read it back would download `batch * seq * hidden` bools.
-        let visualIndices = nonZero(specialMask)
+        // by, found on the host from the token ids themselves (see "Host reads" in
+        // QwenVL.swift): a device-side comparison read back here is a wait on the GPU in the
+        // middle of the pass.
+        let visualIndices = QwenVL.hostPositions(
+            of: [imageTokenIndex, videoTokenIndex], in: inputIds)
 
         let hiddenSize = inputEmbeds.dim(-1)
         guard visualIndices.count * hiddenSize == imageFeatures.size else {
@@ -1826,16 +1847,6 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
             imageFeatures.reshaped([visualIndices.count, hiddenSize])
 
         return (result.reshaped(inputEmbeds.shape), visualIndices)
-    }
-
-    private func nonZero(_ mask: MLXArray) -> [Int] {
-        let values = mask.asArray(Bool.self)
-        var indices: [Int] = []
-        indices.reserveCapacity(values.count)
-        for (idx, value) in values.enumerated() where value {
-            indices.append(idx)
-        }
-        return indices
     }
 
     private func combinedFrames(

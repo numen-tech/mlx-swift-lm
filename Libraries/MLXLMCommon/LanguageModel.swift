@@ -164,9 +164,18 @@ public struct LMInput {
         }
 
         /// Per-batch sequence lengths derived from the optional attention mask.
+        ///
+        /// Summed on the host from the mask's own storage (`MLXArray.hostIntegers`): a model
+        /// reads this in the middle of its prefill, and a device-side reduction read back there
+        /// is a wait on the GPU whose result is garbage when the system refused the work.
         public var sequenceLengths: [Int]? {
             if let mask {
-                return mask.asType(.int32).sum(axis: -1).asArray(Int.self)
+                let values = mask.hostIntegers
+                guard mask.ndim > 1, mask.dim(-1) > 0 else { return [values.reduce(0, +)] }
+                let width = mask.dim(-1)
+                return stride(from: 0, to: values.count, by: width).map {
+                    values[$0 ..< $0 + width].reduce(0, +)
+                }
             }
             guard tokens.ndim == 2 else { return nil }
             return Array(repeating: tokens.dim(1), count: tokens.dim(0))
@@ -180,8 +189,8 @@ public struct LMInput {
         package var carriesPaddingMask: Bool {
             guard let mask else { return false }
             guard !mask.dtype.isFloatingPoint else { return true }
-            // Reduce on the device so only one scalar reaches the host.
-            return !(mask .== 1).all().item(Bool.self)
+            // Read from the mask's own storage, as `sequenceLengths` is.
+            return !mask.hostIsOne.allSatisfy { $0 }
         }
 
         /// Number of logical sequence positions consumed by one model call.
@@ -637,4 +646,63 @@ package protocol HiddenStateLanguageModel: LanguageModel {
     /// Include any logit scaling or soft-capping, so that projecting all positions gives the
     /// same logits as ``LanguageModel/callAsFunction(_:cache:)``.
     func projectLogits(_ hiddenStates: MLXArray) -> MLXArray
+}
+
+extension MLXArray {
+    /// The values of this array as host integers, read from its own storage without building an
+    /// MLX operation (a dtype conversion such as `asArray(Int.self)` on an `int32` array is a
+    /// device-side cast, evaluated and waited for). A floating-point value truncates toward
+    /// zero, as a cast to an integer dtype does.
+    ///
+    /// For what a forward pass reads on the host: token ids, a padding mask, a stored scalar.
+    /// A pass must not branch on a value the GPU computed. A host read of one commits a command
+    /// buffer and waits for it; when the system refuses that buffer (iOS revokes GPU submission
+    /// once the app is in the background) the caller's scoped MLX error handler returns, the
+    /// read hands back an unwritten buffer, and the range, index or count built from it traps.
+    /// So the arrays read this way must hold host data: built from Swift values, not computed.
+    package var hostIntegers: [Int] {
+        func truncated<F: BinaryFloatingPoint>(_ value: F) -> Int {
+            Int(exactly: value.rounded(.towardZero)) ?? 0
+        }
+        switch dtype {
+        case .int32: return asArray(Int32.self).map { Int($0) }
+        case .int64: return asArray(Int64.self).map { Int($0) }
+        case .uint32: return asArray(UInt32.self).map { Int($0) }
+        case .uint64: return asArray(UInt64.self).map { Int(truncatingIfNeeded: $0) }
+        case .int16: return asArray(Int16.self).map { Int($0) }
+        case .uint16: return asArray(UInt16.self).map { Int($0) }
+        case .int8: return asArray(Int8.self).map { Int($0) }
+        case .uint8: return asArray(UInt8.self).map { Int($0) }
+        case .bool: return asArray(Bool.self).map { $0 ? 1 : 0 }
+        case .float32: return asArray(Float.self).map(truncated)
+        case .float64: return asArray(Double.self).map(truncated)
+        default: return asType(.float32).asArray(Float.self).map(truncated)
+        }
+    }
+
+    /// Whether each value of this array equals one, read from its own storage: the host form of
+    /// `self .== 1` on a padding mask. A floating-point value is compared as it is (1.5 is not
+    /// one), where `hostIntegers` would truncate it.
+    package var hostIsOne: [Bool] {
+        switch dtype {
+        case .float32: asArray(Float.self).map { $0 == 1 }
+        case .float64: asArray(Double.self).map { $0 == 1 }
+        case .bool: asArray(Bool.self)
+        case .float16, .bfloat16, .complex64: asType(.float32).asArray(Float.self).map { $0 == 1 }
+        default: hostIntegers.map { $0 == 1 }
+        }
+    }
+
+    /// An all-ones padding mask of shape `[1, count]` built from Swift values. A processor's mask
+    /// is read on the host during the prefill (`hostIsOne`, `LMInput.Text.sequenceLengths`), so it
+    /// must hold host data: `ones(like:)` cast on the device is first evaluated at that read.
+    package static func hostOnesMask(count: Int, dtype: DType = .int8) -> MLXArray {
+        switch dtype {
+        case .int8: MLXArray([Int8](repeating: 1, count: count), [1, count])
+        case .int32: MLXArray([Int32](repeating: 1, count: count), [1, count])
+        case .bool: MLXArray([Bool](repeating: true, count: count), [1, count])
+        case .float32: MLXArray([Float](repeating: 1, count: count), [1, count])
+        default: ones([1, count]).asType(dtype)
+        }
+    }
 }

@@ -13,6 +13,23 @@ private func debug(_ message: @autoclosure () -> String) {
 }
 
 public struct QwenVL {
+    // MARK: Host reads
+    //
+    // A forward pass must not branch on a value the GPU computed (`MLXArray.hostIntegers`,
+    // MLXLMCommon, has the account). What these models read on the host is read from the
+    // caller's own arrays (token ids, the padding mask), which hold host data, and everything
+    // derived from them is computed in Swift.
+
+    /// The flat positions of `tokenIds` whose id is one of `ids`, in order: the host form of
+    /// reading back `tokenIds .== id` and collecting its true positions.
+    static func hostPositions(of ids: Set<Int>, in tokenIds: MLXArray) -> [Int] {
+        var positions: [Int] = []
+        for (index, token) in tokenIds.hostIntegers.enumerated() where ids.contains(token) {
+            positions.append(index)
+        }
+        return positions
+    }
+
     /// The position new tokens are placed from when resuming on a warm cache: the cache offset
     /// plus the rope delta the cached images accumulated, carried in `state` under `key`.
     ///
@@ -36,7 +53,11 @@ public struct QwenVL {
         guard let anchor = state?[key] else {
             throw ContinuationStateError.missingState(model: model, key: key.id)
         }
-        return cacheOffset + anchor.asType(.int32).item(Int.self)
+        // Read from the stored array itself (see "Host reads"): a cast here would be a
+        // device-side operation waited for at the start of every warm continuation.
+        let anchors = anchor.hostIntegers
+        precondition(anchors.count == 1, "\(model): the continuation anchor is one scalar")
+        return cacheOffset + anchors[0]
     }
 
     /// The state a continuation hands back so the next turn re-anchors correctly.
@@ -48,8 +69,19 @@ public struct QwenVL {
         ropeDeltas: MLXArray, cacheOffset: Int, key: LMOutput.Key<MLXArray>
     ) -> LMOutput.State {
         var resumeState = LMOutput.State()
-        resumeState[key] = ropeDeltas - MLXArray(Int32(cacheOffset))
+        resumeState[key] = offsetRelative(ropeDeltas: ropeDeltas, cacheOffset: cacheOffset)
         return resumeState
+    }
+
+    /// `ropeDeltas - cacheOffset`, built on the host when the deltas are `getRopeIndex`'s own
+    /// (`int32`, host data), so the anchor the next turn reads (``continuationAnchor``) is host
+    /// data too and not a subtraction left for the device.
+    static func offsetRelative(ropeDeltas: MLXArray, cacheOffset: Int) -> MLXArray {
+        guard ropeDeltas.dtype == .int32 else { return ropeDeltas - MLXArray(Int32(cacheOffset)) }
+        // Wrapping, as the device's int32 subtraction is.
+        let offset = Int32(truncatingIfNeeded: cacheOffset)
+        let relative = ropeDeltas.asArray(Int32.self).map { $0 &- offset }
+        return MLXArray(relative, ropeDeltas.shape)
     }
 
     /// Rotates half the hidden dims of the input
@@ -65,7 +97,7 @@ public struct QwenVL {
         imageTokenId: Int, videoTokenId: Int
     ) -> MLXArray {
         var imageIndices = [Int]()
-        for (i, v) in inputIds.asArray(Int.self).enumerated() {
+        for (i, v) in inputIds.hostIntegers.enumerated() {
             if v == imageTokenId || v == videoTokenId {
                 imageIndices.append(i)
             }
@@ -344,7 +376,7 @@ public struct QwenVL {
         let tokens = input.text.tokens
         guard tokens.ndim == 2, tokens.dim(0) == 1 else { return nil }
 
-        let ids = tokens.asArray(Int.self)
+        let ids = tokens.hostIntegers
         guard prefixTokenCount > 0, prefixTokenCount < ids.count else { return nil }
 
         // The processor pairs media with an all-ones mask. Anything else is a real
@@ -369,9 +401,9 @@ public struct QwenVL {
         guard !ids.contains(videoTokenId) else { return nil }
 
         let suffixIds = Array(ids[prefixTokenCount...])
-        let suffixTokens = MLXArray(suffixIds).expandedDimensions(axis: 0)
+        let suffixTokens = MLXArray(suffixIds, [1, suffixIds.count])
         let suffixMask = input.text.mask.map { mask in
-            ones([1, suffixIds.count]).asType(mask.dtype)
+            MLXArray.hostOnesMask(count: suffixIds.count, dtype: mask.dtype)
         }
 
         return LMInput(
