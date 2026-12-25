@@ -22,6 +22,7 @@
 #include "grammar_functor.h"
 #include "grammar_impl.h"
 #include "support/dynamic_bitset.h"
+#include "support/encoding.h"
 #include "support/int_set.h"
 #include "support/logging.h"
 #include "support/thread_pool.h"
@@ -712,11 +713,21 @@ void GrammarMatcherForTokenMaskCache::GetFirstCharacterMask(std::bitset<256>& fi
       case xgrammar::Grammar::Impl::GrammarExprType::kCharacterClassStar: {
         if (initial_state_.sub_element_id == 0) {
           bool is_negative = sub_sequence[0];
+          // Fork patch (numen-tech/gemma4-qat#3580): the bounds are code points, not bytes. An ASCII
+          // character is its own first byte; past ASCII the first bytes of a range run from that of
+          // its lower bound to that of its upper one. A negative class may start with any of those.
           for (int i = 1; i < sub_sequence.size(); i += 2) {
-            int left_char = static_cast<uint8_t>(sub_sequence[i]);
-            int right_char = static_cast<uint8_t>(sub_sequence[i + 1]);
-            for (int c = left_char; c <= right_char; ++c) {
+            const int32_t lower = sub_sequence[i];
+            const int32_t upper = sub_sequence[i + 1];
+            for (int32_t c = lower; c <= std::min<int32_t>(upper, 0x7F); ++c) {
               first_character_mask[c] = true;
+            }
+            if (!is_negative && upper > 0x7F) {
+              const int first = static_cast<uint8_t>(CharToUTF8(std::max<int32_t>(lower, 0x80))[0]);
+              const int last = static_cast<uint8_t>(CharToUTF8(upper)[0]);
+              for (int c = first; c <= last; ++c) {
+                first_character_mask[c] = true;
+              }
             }
           }
           if (is_negative) {
