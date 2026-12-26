@@ -819,6 +819,27 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(bool is_
   std::bitset<256> first_character_mask;
   GetFirstCharacterMask(first_character_mask);
 
+  // Fork patch (numen-tech/gemma4-qat#3580): what may follow a half-read character of a class depends
+  // on the bytes already read, which this state does not know. Every token that goes on with one is
+  // left uncertain, so the matcher checks it against its own state.
+  if (!grammar_->per_rule_fsms[init_rule_id_].has_value() && initial_state_.sub_element_id > 0) {
+    const auto& sequence = grammar_->GetGrammarExpr(initial_state_.sequence_id);
+    const auto element_type = grammar_->GetGrammarExpr(sequence[initial_state_.element_id]).type;
+    if (element_type != Grammar::Impl::GrammarExprType::kByteString) {
+      const auto& vocab = tokenizer_info_.GetSortedDecodedVocab();
+      std::vector<std::pair<int32_t, int32_t>> intervals;
+      GetPossibleTokenIntervals(vocab, first_character_mask, intervals);
+      for (const auto& [begin, end] : intervals) {
+        for (int32_t i = begin; i < end; ++i) {
+          tmp_uncertain_indices_.push_back(i);
+        }
+      }
+      return AdaptiveTokenMask(
+          tokenizer_info_.GetVocabSize(), vocab, tmp_accepted_indices_, tmp_uncertain_indices_
+      );
+    }
+  }
+
   bool rejected_filled = GetTokenMaskWithFirstCharacterCheck(first_character_mask, is_root_rule);
   if (rejected_filled) {
     auto return_value = AdaptiveTokenMask(
