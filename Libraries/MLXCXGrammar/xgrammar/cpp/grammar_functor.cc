@@ -1145,7 +1145,9 @@ void AddSameLengthCharacterRange(
     if ((max & 0x00FFFF) != 0xBFBF) {
       int tmp_state_max = fsm.AddState();
       fsm.GetFsm().AddEdge(from, tmp_state_max, byte_max[2], byte_max[2]);
-      AddSameLengthCharacterRange(fsm, tmp_state_max, to, 0x0080, (max & 0x00FFFF));
+      // Fork patch (numen-tech/gemma4-qat#3580): from 0x8080, the lowest two bytes that can follow,
+      // as upstream has it now. It was 0x0080, which left out most characters of the last block.
+      AddSameLengthCharacterRange(fsm, tmp_state_max, to, 0x8080, (max & 0x00FFFF));
     } else {
       byte_max[2]++;
     }

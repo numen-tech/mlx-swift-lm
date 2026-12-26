@@ -20,24 +20,41 @@ struct CharacterClassTests {
     /// The text already written, and the tokens that may and may not follow it: the mask and the
     /// matcher must both say so. A class after a group is judged where a token spans the two, by the
     /// lookahead that builds the mask; the class of a long key is judged by the matcher too.
+    ///
+    /// `陈` and `하` begin with the same byte as the last character of their class. `<E9>` is that
+    /// byte alone: a model may write a character in pieces. The low bytes of `[à-ſ]` are E0 to 7F, no
+    /// range at all, which read past the end of an empty list.
     private static let rows:
-        [(schema: String, written: String, allowed: [String], refused: [String])] = [
-            (value("^(Mr|Ms)[一-龥]{1,20}$"), "\"", ["Mr", "Mr王"], ["Mrs", "Mr0", "Mr\"", "Mrя"]),
-            (value("^(Mr|Ms)[а-я]{1,20}$"), "\"", ["Mr", "Mrя"], ["Mrs", "Mr0", "Mr\"", "Mr王"]),
-            (value("^(Mr|Ms)[a-z一-龥]{1,20}$"), "\"", ["Mrs", "Mr王"], ["Mr0", "Mr\"", "Mrя"]),
-            (key("^[一-龥]{1,200}$"), "{\"", ["王", "王五"], ["s", "0", "Mr", "я", "s王"]),
-            (key("^[а-я]{1,200}$"), "{\"", ["я", "яя"], ["s", "0", "Mr", "王"]),
-            (key("^[a-z一-龥]{1,200}$"), "{\"", ["s", "王", "s王"], ["0", "Mr", "я"]),
+        [(schema: String, written: [String], allowed: [String], refused: [String])] = [
+            (value("^(Mr|Ms)[一-龥]{1,20}$"), ["\""], ["Mr", "Mr王"], ["Mrs", "Mr0", "Mr\"", "Mrя"]),
+            (value("^(Mr|Ms)[а-я]{1,20}$"), ["\""], ["Mr", "Mrя"], ["Mrs", "Mr0", "Mr\"", "Mr王"]),
+            (value("^(Mr|Ms)[a-z一-龥]{1,20}$"), ["\""], ["Mrs", "Mr王"], ["Mr0", "Mr\"", "Mrя"]),
+            (key("^[一-龥]{1,200}$"), ["{", "\""], ["王", "王五"], ["s", "0", "Mr", "я", "s王"]),
+            (key("^[а-я]{1,200}$"), ["{", "\""], ["я", "яя"], ["s", "0", "Mr", "王"]),
+            (key("^[a-z一-龥]{1,200}$"), ["{", "\""], ["s", "王", "s王"], ["0", "Mr", "я"]),
+            (value("^[一-龥]{1,20}$"), ["\""], ["王", "陈"], ["s", "龦"]),
+            (value("^[가-힣]{1,20}$"), ["\""], ["하"], ["s", "陈"]),
+            (value("^(Mr|Ms)[一-龥]{1,200}$"), ["\"", "Mr", "<E9>"], ["<99>"], ["s", "王", "<E9>"]),
+            (
+                value("^(Mr|Ms)[a-z一-龥]{1,200}$"), ["\"", "Mr", "<E9>"], ["<99>"],
+                ["s", "王", "<E9>"]
+            ),
+            (key("^[a-z一-龥]{1,200}$"), ["{", "\"", "<E9>"], ["<99>"], ["s", "王", "<E9>"]),
+            (value("^(Mr|Ms)[à-ſ]{1,200}$"), ["\"", "Mr"], ["é"], ["s", "0", "я"]),
         ]
 
     private static let tokens = [
         "</s>", "{", "\"", "s", "0", "я", "王", "Mr", "Mrs", "Mr0", "Mr\"", "Mr王", "Mrя", "яя", "王五",
-        "s王",
+        "s王", "陈", "龦", "하", "é", "<E9>", "<99>",
     ]
 
     @Test
     func testAClassBeyondASCIIComparesWholeCodePoints() throws {
-        let words = Self.tokens.map { Array($0.utf8CString) }
+        let words = Self.tokens.map { token in
+            token.wholeMatch(of: /<([0-9A-F]{2})>/).map {
+                [CChar(bitPattern: UInt8($0.1, radix: 16)!), 0]
+            } ?? Array(token.utf8CString)
+        }
         var info: OpaquePointer?
         let pointers = words.map { word in
             let copy = UnsafeMutablePointer<CChar>.allocate(capacity: word.count)
@@ -62,8 +79,8 @@ struct CharacterClassTests {
             var matcher: OpaquePointer?
             #expect(xg_matcher_new(compiled, &matcher) == XG_OK)
             defer { xg_matcher_free(matcher) }
-            for character in row.written {
-                let token = try #require(Self.tokens.firstIndex(of: String(character)))
+            for text in row.written {
+                let token = try #require(Self.tokens.firstIndex(of: text))
                 #expect(xg_matcher_accept_token(matcher, Int32(token)) == XG_OK, "\(row.schema)")
             }
 
