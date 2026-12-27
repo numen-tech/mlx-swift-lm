@@ -1124,16 +1124,19 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentSuccessors(int max_result_num_st
       }
     }
     // Case 1: Like ab | ac | ad, then they can be merged into a(b | c | d).
+    // Fork patch (numen-tech/gemma4-qat#3739), from mlc-ai/xgrammar 26a71ab34 (#911, first part): the start state is also entered
+    // without taking any edge, so it is never equivalent to a state that is only reached through the
+    // start state's own self-loop label.
     bool is_equiv_successor = false;
     for (int i = 0; i < static_cast<int>(previous_states.size()); i++) {
-      if (previous_states[i].size() != 1 || union_find_set.Count(i)) {
+      if (previous_states[i].size() != 1 || union_find_set.Count(i) || i == result.GetStart()) {
         continue;
       }
       const auto& previous_state = previous_states[i].begin()->first;
       const auto& edges_to_i = previous_states[i].begin()->second;
       const auto& siblings = next_states[previous_state];
       for (const auto& [sibling, edges_to_sibling] : siblings) {
-        if (sibling <= i || previous_states[sibling].size() != 1 ||
+        if (sibling <= i || previous_states[sibling].size() != 1 || sibling == result.GetStart() ||
             result.IsEndState(sibling) != result.IsEndState(i)) {
           continue;
         }
@@ -1182,7 +1185,10 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentSuccessors(int max_result_num_st
       const auto& node_edges = result.GetFsm().GetEdges(i);
       const auto& siblings = previous_states[next_state];
       for (const auto& [sibling, edges_to_sibling] : siblings) {
-        if (sibling <= i || next_states[sibling].size() != 1 ||
+        // Fork patch (numen-tech/gemma4-qat#3739), from mlc-ai/xgrammar 8d22ba086 (#632): avoid chaining a Case 2 merge onto a state
+        // already merged earlier in this iteration (typically by Case 1), which can over-merge via
+        // transitive closure.
+        if (sibling <= i || union_find_set.Count(sibling) || next_states[sibling].size() != 1 ||
             result.IsEndState(i) != result.IsEndState(sibling)) {
           continue;
         }
@@ -1203,7 +1209,7 @@ FSMWithStartEnd FSMWithStartEnd::MergeEquivalentSuccessors(int max_result_num_st
           union_find_set.Add(i);
           union_find_set.Add(sibling);
           union_find_set.Union(i, sibling);
-          is_equiv_successor = true;
+          is_equiv_precursor = true;
         }
       }
     }

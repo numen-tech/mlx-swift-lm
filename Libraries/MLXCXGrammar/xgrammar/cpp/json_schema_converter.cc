@@ -1469,6 +1469,36 @@ std::string JSONSchemaConverter::GenerateFloatRangeRegex(
     return "^-?\\d+(\\.\\d{1," + std::to_string(precision) + "})?$";
   }
 
+  // Fork patch (numen-tech/gemma4-qat#3739): one whole bound that is not negative is held exactly.
+  // The code below leaves out the bound's own integer with a fraction (`minimum: 0` refuses 0.45),
+  // the numbers between -1 and 0 (`maximum: 1` refuses -0.45), more than six decimals and every
+  // exponent. A reply that starts to write such a number then ends as another one: 0.45 becomes 0.
+  // An exponent is taken where it moves the number away from the bound.
+  auto is_whole = [](double bound) {
+    return bound >= 0 && bound <= 9007199254740991.0 && bound == std::floor(bound);
+  };
+  const std::string fraction = "(\\.\\d+)?";
+  const std::string unsigned_number = "(0|[1-9]\\d*)" + fraction + "([eE][+-]?\\d+)?";
+  if (start && !end && is_whole(start.value())) {
+    if (start.value() == 0) {
+      return "^" + unsigned_number + "$";
+    }
+    int64_t bound = static_cast<int64_t>(start.value());
+    std::string above = GenerateRangeRegex(bound + 1, std::nullopt);
+    return "^(" + std::to_string(bound) + "|" + above.substr(1, above.length() - 2) + ")" +
+           fraction + "([eE][+]?\\d+)?$";
+  }
+  if (!start && end && is_whole(end.value())) {
+    int64_t bound = static_cast<int64_t>(end.value());
+    std::string result = "^(-" + unsigned_number + "|" + std::to_string(bound) + "(\\.0+)?";
+    if (bound > 0) {
+      std::string below = GenerateRangeRegex(0, bound - 1);
+      std::string shrinks = "([eE]-\\d+)?";
+      result += shrinks + "|" + below.substr(1, below.length() - 2) + fraction + shrinks;
+    }
+    return result + ")$";
+  }
+
   std::vector<std::string> parts;
 
   int64_t startInt = 0;
